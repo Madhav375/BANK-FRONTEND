@@ -2,11 +2,19 @@ const API_BASE = (import.meta.env.VITE_API_URL || "http://localhost:5000").repla
 
 import React, { useEffect, useState } from "react";
 import { Routes, Route, useNavigate } from "react-router-dom";
-import { Layout, Intro, Button, Field, Table, Status, Foot, money, name } from "./components";
+import { Layout, Intro, Button, Field, Table, Status, Foot, money } from "./components";
 import { Plus, ArrowLeftRight, WalletCards, Users, Building2 } from "lucide-react";
 
 const CreditCardIcon = WalletCards;
 const LandmarkIcon = Building2;
+
+function calcEMI(principal, annualRate, months) {
+  const P = Number(principal) || 0;
+  const n = Number(months) || 36;
+  const r = (Number(annualRate) || 0) / 12 / 100;
+  if (r === 0) return P / n;
+  return (P * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
+}
 
 function Dashboard({ d, user }) {
   let go = useNavigate();
@@ -95,9 +103,6 @@ function Entity({ title, subtitle, kind, d, setD, notify }) {
     branch_id: "1",
     account_type: "Savings",
     balance: "1000",
-    loan_type: "Personal",
-    principal_amount: "100000",
-    interest_rate: "9.5",
   });
 
   let fields =
@@ -105,18 +110,14 @@ function Entity({ title, subtitle, kind, d, setD, notify }) {
       ? ["first_name", "last_name", "pan_number", "phone", "email"]
       : kind === "branches"
       ? ["ifsc_code", "branch_name", "city", "state"]
-      : kind === "accounts"
-      ? ["customer_id", "branch_id", "account_type", "balance"]
-      : ["customer_id", "branch_id", "loan_type", "principal_amount", "interest_rate"];
+      : ["customer_id", "branch_id", "account_type", "balance"];
 
   let list =
     kind === "customers"
       ? d.customers
       : kind === "branches"
       ? d.branches
-      : kind === "accounts"
-      ? d.accounts
-      : d.loans;
+      : d.accounts;
 
   let filtered = list.filter((x) =>
     Object.values(x).join(" ").toLowerCase().includes(search.toLowerCase())
@@ -147,9 +148,7 @@ function Entity({ title, subtitle, kind, d, setD, notify }) {
       ? ["customer_id", "first_name", "last_name", "pan_number", "phone", "email"]
       : kind === "branches"
       ? ["branch_id", "ifsc_code", "branch_name", "city", "state"]
-      : kind === "accounts"
-      ? ["account_number", "customer_id", "branch_id", "account_type", "balance", "status"]
-      : ["loan_id", "customer_id", "branch_id", "loan_type", "principal_amount", "interest_rate", "status"];
+      : ["account_number", "customer_id", "branch_id", "account_type", "balance", "status"];
 
   return (
     <>
@@ -163,9 +162,7 @@ function Entity({ title, subtitle, kind, d, setD, notify }) {
               ? "account"
               : kind === "customers"
               ? "customer"
-              : kind === "branches"
-              ? "branch"
-              : "loan"}
+              : "branch"}
           </Button>
         }
       />
@@ -179,7 +176,7 @@ function Entity({ title, subtitle, kind, d, setD, notify }) {
                 value={f[k]}
                 onChange={(v) => F({ ...f, [k]: v })}
                 required
-                type={["balance", "principal_amount", "interest_rate"].includes(k) ? "number" : "text"}
+                type={k === "balance" ? "number" : "text"}
               />
             ))}
             <div className="form-actions">
@@ -201,7 +198,7 @@ function Entity({ title, subtitle, kind, d, setD, notify }) {
             <tr key={r[cols[0]] || i}>
               {cols.map((c) => (
                 <td key={c}>
-                  {c === "balance" || c === "principal_amount" ? (
+                  {c === "balance" ? (
                     money(r[c])
                   ) : c === "status" ? (
                     <Status value={r[c]} />
@@ -214,6 +211,259 @@ function Entity({ title, subtitle, kind, d, setD, notify }) {
           ))}
         />
         <Foot n={filtered.length} label={kind} />
+      </section>
+    </>
+  );
+}
+
+function LoansManager({ d, user, setLoans, setAccounts, setTransactions, setAuditLogs, setLoanPayments, notify }) {
+  const [open, setOpen] = useState(false);
+  const [payLoan, setPayLoan] = useState(null);
+  const [payAcc, setPayAcc] = useState("");
+  const [payAmt, setPayAmt] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [f, setF] = useState({
+    customer_id: "",
+    branch_id: "1",
+    loan_type: "Personal",
+    principal_amount: "100000",
+    interest_rate: "9.5",
+    tenure_months: "36",
+  });
+
+  const paidByLoan = d.loanPayments.reduce((acc, p) => {
+    acc[p.loan_id] = (acc[p.loan_id] || 0) + Number(p.amount);
+    return acc;
+  }, {});
+
+  async function createLoan(e) {
+    e.preventDefault();
+    try {
+      const res = await fetch(`${API_BASE}/api/loans`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(f),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not create loan.");
+      setLoans((p) => [data, ...p]);
+      setOpen(false);
+      notify("Loan application submitted (Under Review).");
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function updateStatus(loanId, status) {
+    try {
+      const res = await fetch(`${API_BASE}/api/loans/${loanId}/status`, {
+        method: "PATCH",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      const updated = await res.json();
+      if (!res.ok) throw new Error(updated.error || "Status update failed.");
+      setLoans((p) => p.map((l) => (l.loan_id === loanId ? updated : l)));
+      notify(`Loan #${loanId} marked as ${status}.`);
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function submitEMI(e) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/loans/${payLoan.loan_id}/pay`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account_number: payAcc, amount: payAmt }),
+      });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || "EMI payment failed.");
+      setAccounts(result.accounts);
+      setLoans(result.loans);
+      setTransactions((p) => [result.transaction, ...p]);
+      setAuditLogs(result.auditLogs);
+      setLoanPayments(result.loanPayments);
+      setPayLoan(null);
+      notify("EMI payment recorded successfully.");
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const previewEMI = calcEMI(f.principal_amount, f.interest_rate, f.tenure_months);
+
+  return (
+    <>
+      <Intro
+        title="Loan Management"
+        subtitle="Sanction loans, track repayment progress, and process monthly EMIs."
+        action={
+          <Button onClick={() => setOpen(!open)}>
+            <Plus size={16} /> New Loan Application
+          </Button>
+        }
+      />
+
+      {open && (
+        <section className="panel">
+          <form className="form-grid" onSubmit={createLoan}>
+            <Field label="Customer" value={f.customer_id} onChange={(v) => setF({ ...f, customer_id: v })} required>
+              <select required value={f.customer_id} onChange={(e) => setF({ ...f, customer_id: e.target.value })}>
+                <option value="">Select customer</option>
+                {d.customers.map((c) => (
+                  <option key={c.customer_id} value={c.customer_id}>
+                    #{c.customer_id} · {c.first_name} {c.last_name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Branch" value={f.branch_id} onChange={(v) => setF({ ...f, branch_id: v })} required>
+              <select required value={f.branch_id} onChange={(e) => setF({ ...f, branch_id: e.target.value })}>
+                {d.branches.map((b) => (
+                  <option key={b.branch_id} value={b.branch_id}>
+                    {b.branch_name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Loan Type" value={f.loan_type} onChange={(v) => setF({ ...f, loan_type: v })} required>
+              <select value={f.loan_type} onChange={(e) => setF({ ...f, loan_type: e.target.value })}>
+                {["Home", "Auto", "Education", "Personal", "Business"].map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field
+              label="Principal (₹)"
+              type="number"
+              value={f.principal_amount}
+              onChange={(v) => setF({ ...f, principal_amount: v })}
+              required
+            />
+            <Field
+              label="Interest Rate (%)"
+              type="number"
+              value={f.interest_rate}
+              onChange={(v) => setF({ ...f, interest_rate: v })}
+              required
+            />
+            <Field
+              label="Tenure (Months)"
+              type="number"
+              value={f.tenure_months}
+              onChange={(v) => setF({ ...f, tenure_months: v })}
+              required
+            />
+            <div className="emi-preview">
+              Estimated Monthly EMI: <strong>{money(previewEMI)}</strong>
+            </div>
+            <div className="form-actions">
+              <Button type="submit">Submit Application</Button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {payLoan && (
+        <section className="panel emi-box">
+          <h3>
+            Pay EMI for Loan #{payLoan.loan_id} ({payLoan.loan_type})
+          </h3>
+          <form className="form-grid" onSubmit={submitEMI}>
+            <Field label="Debit Account" value={payAcc} onChange={setPayAcc} required>
+              <select required value={payAcc} onChange={(e) => setPayAcc(e.target.value)}>
+                <option value="">Select active account</option>
+                {d.accounts
+                  .filter((a) => a.status === "Active")
+                  .map((a) => (
+                    <option key={a.account_number} value={a.account_number}>
+                      {a.account_number} · {money(a.balance)}
+                    </option>
+                  ))}
+              </select>
+            </Field>
+            <Field label="EMI Amount (₹)" type="number" value={payAmt} onChange={setPayAmt} required />
+            <div className="form-actions">
+              <Button type="submit" disabled={busy}>
+                {busy ? "Processing..." : "Confirm EMI Payment"}
+              </Button>
+              <Button type="button" kind="secondary" onClick={() => setPayLoan(null)}>
+                Cancel
+              </Button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      <section className="panel">
+        <Table
+          cols={["Loan ID", "Customer", "Type", "Principal", "Monthly EMI", "Repaid", "Status", "Actions"]}
+          rows={d.loans.map((l) => {
+            const cust = d.customers.find((c) => c.customer_id === l.customer_id);
+            const emi = calcEMI(l.principal_amount, l.interest_rate, l.tenure_months);
+            const paid = paidByLoan[l.loan_id] || 0;
+            const pct = Math.min(100, Math.round((paid / Number(l.principal_amount)) * 100));
+            return (
+              <tr key={l.loan_id}>
+                <td>#{l.loan_id}</td>
+                <td>{cust ? `${cust.first_name} ${cust.last_name}` : `ID ${l.customer_id}`}</td>
+                <td>
+                  {l.loan_type} ({l.interest_rate}%)
+                </td>
+                <td>{money(l.principal_amount)}</td>
+                <td>
+                  <strong>{money(emi)}</strong> / mo
+                </td>
+                <td>
+                  <div>
+                    {money(paid)} ({pct}%)
+                  </div>
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${pct}%` }} />
+                  </div>
+                </td>
+                <td>
+                  <Status value={l.status} />
+                </td>
+                <td className="action-cell">
+                  {l.status === "Under Review" && user?.role === "admin" && (
+                    <>
+                      <button className="mini-btn approve" onClick={() => updateStatus(l.loan_id, "Active")}>
+                        Approve
+                      </button>
+                      <button className="mini-btn reject" onClick={() => updateStatus(l.loan_id, "Rejected")}>
+                        Reject
+                      </button>
+                    </>
+                  )}
+                  {l.status === "Active" && (
+                    <button
+                      className="mini-btn pay"
+                      onClick={() => {
+                        setPayLoan(l);
+                        setPayAmt(Math.round(emi));
+                        setPayAcc("");
+                      }}
+                    >
+                      Pay EMI
+                    </button>
+                  )}
+                  {l.status === "Closed" && <span className="muted">Paid off</span>}
+                </td>
+              </tr>
+            );
+          })}
+        />
       </section>
     </>
   );
@@ -270,33 +520,114 @@ function Audit({ d }) {
 }
 
 function Reports({ d }) {
+  const totalBalance = d.accounts.reduce((s, a) => s + Number(a.balance || 0), 0);
+  const activeLoans = d.loans.filter((l) => l.status === "Active");
+  const loanPortfolio = activeLoans.reduce((s, l) => s + Number(l.principal_amount || 0), 0);
+
+  const totalsByType = { Deposit: 0, Withdrawal: 0, Transfer: 0 };
+  d.transactions.forEach((t) => {
+    if (totalsByType[t.transaction_type] !== undefined) {
+      totalsByType[t.transaction_type] += Number(t.amount || 0);
+    }
+  });
+  const maxTx = Math.max(1, ...Object.values(totalsByType));
+
+  const branchStats = d.branches
+    .map((b) => {
+      const bal = d.accounts
+        .filter((a) => a.branch_id === b.branch_id)
+        .reduce((s, a) => s + Number(a.balance || 0), 0);
+      return { name: b.branch_name, city: b.city, balance: bal };
+    })
+    .sort((a, b) => b.balance - a.balance);
+  const maxBranch = Math.max(1, ...branchStats.map((b) => b.balance));
+
+  const accountTypes = ["Savings", "Current", "Fixed Deposit"].map((type) => {
+    const matching = d.accounts.filter((a) => a.account_type === type);
+    return {
+      type,
+      count: matching.length,
+      balance: matching.reduce((s, a) => s + Number(a.balance || 0), 0),
+    };
+  });
+
   return (
     <>
-      <Intro title="Reports & analytics" subtitle="Banking records overview." />
+      <Intro
+        title="Analytics & Reports"
+        subtitle="Real-time liquidity, transaction volume, and branch performance."
+      />
+
       <div className="stat-grid">
         {[
-          ["Customers", d.customers.length],
-          ["Branches", d.branches.length],
-          ["Accounts", d.accounts.length],
-          ["Loans", d.loans.length],
-          ["Transactions", d.transactions.length],
-        ].map((x) => (
-          <div className="stat-card" key={x[0]}>
-            <div className="stat-top">{x[0]}</div>
-            <strong>{x[1]}</strong>
+          ["Total Liquidity", money(totalBalance)],
+          ["Active Loan Portfolio", money(loanPortfolio)],
+          ["Total Deposits", money(totalsByType.Deposit)],
+          ["Total Withdrawals", money(totalsByType.Withdrawal)],
+        ].map(([label, val]) => (
+          <div className="stat-card" key={label}>
+            <div className="stat-top">{label}</div>
+            <strong>{val}</strong>
           </div>
         ))}
       </div>
+
+      <div className="analytics-grid">
+        <section className="panel">
+          <h3>Transaction Volume by Type</h3>
+          <div className="bar-chart">
+            {Object.entries(totalsByType).map(([type, val]) => (
+              <div className="bar-row" key={type}>
+                <div className="bar-meta">
+                  <span>{type}</span>
+                  <strong>{money(val)}</strong>
+                </div>
+                <div className="progress-track lg">
+                  <div
+                    className={`progress-fill ${type.toLowerCase()}`}
+                    style={{ width: `${Math.round((val / maxTx) * 100)}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="panel">
+          <h3>Branch Liquidity Breakdown</h3>
+          <div className="bar-chart">
+            {branchStats.map((b) => (
+              <div className="bar-row" key={b.name}>
+                <div className="bar-meta">
+                  <span>
+                    {b.name} ({b.city})
+                  </span>
+                  <strong>{money(b.balance)}</strong>
+                </div>
+                <div className="progress-track lg">
+                  <div
+                    className="progress-fill branch"
+                    style={{ width: `${Math.round((b.balance / maxBranch) * 100)}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+
       <section className="panel">
-        <h3>Account balances by customer</h3>
+        <h3>Account Distribution</h3>
         <Table
-          cols={["Account number", "Customer ID", "Account type", "Balance"]}
-          rows={d.accounts.map((a) => (
-            <tr key={a.account_number}>
-              <td>{a.account_number}</td>
-              <td>{a.customer_id}</td>
-              <td>{a.account_type}</td>
+          cols={["Account Type", "Total Accounts", "Combined Balance", "Share of Liquidity"]}
+          rows={accountTypes.map((a) => (
+            <tr key={a.type}>
+              <td>
+                <strong>{a.type}</strong>
+              </td>
+              <td>{a.count}</td>
               <td>{money(a.balance)}</td>
+              <td>{totalBalance ? `${Math.round((a.balance / totalBalance) * 100)}%` : "0%"}</td>
             </tr>
           ))}
         />
@@ -518,6 +849,7 @@ function BankApp({ user }) {
   let [loans, setLoans] = useState([]);
   let [transactions, setTransactions] = useState([]);
   let [auditLogs, setAuditLogs] = useState([]);
+  let [loanPayments, setLoanPayments] = useState([]);
   let [toast, setToast] = useState("");
   let [loading, setLoading] = useState(true);
 
@@ -539,6 +871,7 @@ function BankApp({ user }) {
         setLoans(data.loans);
         setTransactions(data.transactions);
         setAuditLogs(data.auditLogs);
+        setLoanPayments(data.loanPayments || []);
         setLoading(false);
       })
       .catch((error) => {
@@ -548,7 +881,7 @@ function BankApp({ user }) {
       });
   }, []);
 
-  let d = { branches, customers, accounts, loans, transactions, auditLogs };
+  let d = { branches, customers, accounts, loans, transactions, auditLogs, loanPayments };
 
   return (
     <>
@@ -598,12 +931,14 @@ function BankApp({ user }) {
           <Route
             path="loans"
             element={
-              <Entity
-                title="Loan management"
-                subtitle="LOAN table with principal and interest rate."
-                kind="loans"
+              <LoansManager
                 d={d}
-                setD={setLoans}
+                user={user}
+                setLoans={setLoans}
+                setAccounts={setAccounts}
+                setTransactions={setTransactions}
+                setAuditLogs={setAuditLogs}
+                setLoanPayments={setLoanPayments}
                 notify={notify}
               />
             }
@@ -901,3 +1236,5 @@ function AuthGate() {
 }
 
 export default AuthGate;
+
+
